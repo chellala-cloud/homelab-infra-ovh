@@ -4,7 +4,7 @@
 
 ## 1. Objectif et principe
 
-pfSense a besoin d'Internet pour terminer son installation, alors que l'IP failover OVH (en /32, avec vMAC) n'est pas dans le sous-réseau de la passerelle OVH. On contourne ce point avec un **sas vNAT temporaire** :
+pfSense a besoin d'Internet pour terminer son installation, alors que l'IP additionnelle OVH (en /32, avec vMAC) n'est pas dans le sous-réseau de la passerelle OVH. On contourne ce point avec un **sas vNAT temporaire** :
 
 - `vmbr100` : bridge virtuel sans port physique. L'hôte Proxmox y est la passerelle (`10.0.0.1`) et fait du NAT vers Internet. C'est le **WAN** de pfSense pendant l'installation.
 - `vmbr101` : bridge virtuel privé, c'est le **LAN** de pfSense. L'hôte y a une IP pour atteindre la GUI via un tunnel SSH.
@@ -40,7 +40,7 @@ Dans ce document, la VM pfSense a l'identifiant `100`. Adaptez-le si besoin.
 - Accès SSH à l'hôte Proxmox VE avec l'utilisateur d'administration (`root` est interdit en SSH). Les commandes de ce document s'exécutent en root : `sudo -i`, ou `sudo` devant chaque commande.
 - L'ISO de pfSense CE, téléchargée depuis le site officiel, et son empreinte SHA256 pour la vérifier.
 - Le nom du stockage disponible : `pvesm status`.
-- L'IP failover n'est **pas** nécessaire pour cette phase.
+- L'IP additionnelle n'est **pas** nécessaire pour cette phase.
 
 ## 4. Création des bridges
 
@@ -164,25 +164,28 @@ Comparez l'empreinte avec celle publiée. Vous pouvez aussi envoyer l'ISO par l'
 
 ### 6.2 Créer la VM en ligne de commande
 
-Remplacez `<stockage>` par le nom relevé avec `pvesm status` (par exemple `local` ou `local-lvm`).
+Le disque est un fichier `qcow2` : il faut un stockage de type répertoire, ici `local` (`pvesm status` liste les stockages ; `local-lvm` ne convient pas à ce format).
 
 ```
 qm create 100 \
-  --name pfsense \
+  --name PfSense \
   --ostype other \
-  --cores 2 \
+  --sockets 1 \
+  --cores 1 \
+  --cpu x86-64-v2-AES \
   --memory 2048 \
-  --cpu host \
-  --scsihw virtio-scsi-single \
-  --scsi0 <stockage>:16 \
+  --ide0 local:22,format=qcow2 \
   --net0 virtio,bridge=vmbr100 \
-  --net1 virtio,bridge=vmbr101 \
+  --net1 virtio,bridge=vmbr101,firewall=1 \
   --ide2 local:iso/pfSense-CE-<version>-RELEASE-amd64.iso,media=cdrom \
-  --boot order='ide2;scsi0' \
-  --onboot 1
+  --boot order='ide2;ide0' \
+  --onboot 1 \
+  --startup order=1,up=60
 ```
 
-- `net0` (WAN) est sur `vmbr100` et `net1` (LAN) sur `vmbr101`. Dans pfSense, ils apparaîtront comme `vtnet0` et `vtnet1`.
+Cette commande est reconstituée à partir de la configuration réelle de la VM (`qm config 100`) : je ne l'ai pas rejouée. Le disque est un disque IDE de 22 Go, la VM a 1 cœur et 2 Go de mémoire.
+
+- `net0` (WAN) est sur `vmbr100` et `net1` (LAN) sur `vmbr101`. Seule `net1` a `firewall=1` : le pare-feu de Proxmox peut filtrer cette carte, ce qui crée les ponts intermédiaires `fwbr100i1` et `fwpr100p1` qu'on voit ensuite avec `bridge vlan show`. `net0` n'en a pas. Dans pfSense, ils apparaîtront comme `vtnet0` et `vtnet1`.
 - Vérification : `qm config 100 | grep -E 'net|boot|ide2'`.
 
 ### 6.3 Démarrer
@@ -197,14 +200,14 @@ Ouvrez ensuite la console : **VM 100 → Console** (noVNC).
 
 1. Acceptez la licence, puis choisissez **Install pfSense**.
 2. Choisissez la disposition du clavier (par exemple French).
-3. Partitionnement : **Auto (UFS)** est le plus simple, **Auto (ZFS)** est possible. Sélectionnez le disque virtuel de 16 Go.
+3. Partitionnement : **Auto (UFS)** est le plus simple, **Auto (ZFS)** est possible. Sélectionnez le disque virtuel de 22 Go.
 4. Si l'installateur propose de configurer le réseau, saisissez à la main : IP `10.0.0.2/24`, passerelle `10.0.0.1`, DNS `1.1.1.1`. Le sas vNAT n'a pas de serveur DHCP.
 5. Laissez l'installation se terminer. À la fin, refusez la configuration manuelle (**No**) et choisissez **Reboot**.
 6. Retirez l'ISO pendant le redémarrage, depuis l'hôte :
 
 ```
 qm set 100 --ide2 none,media=cdrom
-qm set 100 --boot order=scsi0
+qm set 100 --boot order=ide0
 ```
 
 ## 8. Configuration des interfaces dans la console pfSense
@@ -311,7 +314,7 @@ ifconfig vtnet1 -rxcsum -txcsum -tso -lro
 
 Pour le rendre permanent : **System → Advanced → Networking**, cochez *Disable hardware checksum offload*, *Disable hardware TCP segmentation offload* et *Disable hardware large receive offload*, puis redémarrez pfSense.
 
-## 12. Basculer sur l'IP failover
+## 12. Basculer sur l'IP additionnelle
 
 **Fait.** Une fois pfSense installé, il n'a plus besoin du sas pour fonctionner en `/32`. Je garde le sas (bloc `vmbr100` et NAT de l'hôte) jusqu'à ce que le VPN fonctionne : il me permet de revenir en arrière.
 
@@ -326,7 +329,7 @@ ip route show default
 ```
 
 - La première commande prend l'instantané.
-- La troisième donne la passerelle d'OVH (`default via X.X.X.254 dev vmbr0`), qui est aussi celle de l'IP failover.
+- La troisième donne la passerelle d'OVH (`default via X.X.X.254 dev vmbr0`), qui est aussi celle de l'IP additionnelle.
 - Dans le manager OVH, l'IP additionnelle doit avoir une **MAC virtuelle** (type `ovh`) : je la note.
 
 ### 12.2 Brancher le WAN sur `vmbr0` avec la MAC virtuelle
@@ -338,14 +341,14 @@ qm config 100 | grep net
 qm start 100
 ```
 
-`net0` doit être sur `vmbr0` avec la MAC d'OVH, et `net1` toujours sur `vmbr101`. Pas de `firewall=1` sur cette interface. Une fois la VM redémarrée, je rouvre la GUI par le tunnel : **Status → Interfaces** doit afficher la MAC virtuelle sur le WAN. Il est normal que pfSense n'ait plus de sortie Internet à ce stade, son WAN étant encore en `10.0.0.2`.
+`net0` doit être sur `vmbr0` avec la MAC d'OVH, et `net1` toujours sur `vmbr101`. Pas de `firewall=1` sur `net0`. Une fois la VM redémarrée, je rouvre la GUI par le tunnel : **Status → Interfaces** doit afficher la MAC virtuelle sur le WAN. Il est normal que pfSense n'ait plus de sortie Internet à ce stade, son WAN étant encore en `10.0.0.2`.
 
 ### 12.3 Configurer le WAN dans la GUI
 
-La console ne permet pas cette configuration : elle refuse une passerelle située hors du sous-réseau de l'interface, ce qui est le cas d'une IP failover en `/32`.
+La console ne permet pas cette configuration : elle refuse une passerelle située hors du sous-réseau de l'interface, ce qui est le cas d'une IP additionnelle en `/32`.
 
 1. **System → Routing → Gateways → Add** : interface `WAN`, famille `IPv4`, nom `ovh_gw_failover`, adresse `<PASSERELLE_OVH>`, option **Use non-local gateway through interface specific route** cochée.
-2. **Interfaces → WAN** : type `Static IPv4`, adresse `<IP_FAILOVER>` avec le masque `/32`, passerelle amont `ovh_gw_failover`. Dans *Reserved Networks*, cocher **Block private networks and loopback addresses** et **Block bogon networks** : elles ne servaient pas pendant le sas, car le WAN était privé, et elles sont justifiées maintenant qu'il est public.
+2. **Interfaces → WAN** : type `Static IPv4`, adresse `<IP_ADDITIONNELLE>` avec le masque `/32`, passerelle amont `ovh_gw_failover`. Dans *Reserved Networks*, cocher **Block private networks and loopback addresses** et **Block bogon networks** : elles ne servaient pas pendant le sas, car le WAN était privé, et elles sont justifiées maintenant qu'il est public.
 3. **System → Routing → Gateways** : passerelle par défaut IPv4 = `ovh_gw_failover`, puis suppression de l'ancienne passerelle `10.0.0.1`.
 
 ### 12.4 Vérifier
@@ -356,9 +359,9 @@ La console ne permet pas cette configuration : elle refuse une passerelle situé
 - **Status → NTP** : synchronisation active.
 - **System → Update** : la page se charge sans erreur.
 
-### 12.5 Pare-feu OVH de l'IP failover
+### 12.5 Pare-feu OVH de l'IP additionnelle
 
-Il est propre à chaque IP : les règles de l'IP principale ne protègent pas l'IP failover. Les règles à créer, puis activer en dernier, sont dans [04-hardening.md](04-hardening.md). Après l'activation, je refais les vérifications de l'étape 12.4.
+Il est propre à chaque IP : les règles de l'IP principale ne protègent pas l'IP additionnelle. Les règles à créer, puis activer en dernier, sont dans [04-hardening.md](04-hardening.md). Après l'activation, je refais les vérifications de l'étape 12.4.
 
 ### 12.6 Retirer le sas
 
@@ -402,7 +405,7 @@ sysctl net.ipv4.ip_forward
 
 Les deux premières commandes ne doivent montrer que les politiques par défaut. Le forwarding IPv4 de l'hôte n'a plus d'utilité une fois le sas retiré.
 
-**Retester tous les accès** : VPN (GUI de pfSense, GUI de Proxmox, SSH), tunnel SSH de secours (VPN coupé), SSH direct, GUI de Proxmox directe, et sortie de pfSense (`fetch -qo - https://ifconfig.me` doit afficher l'IP failover).
+**Retester tous les accès** : VPN (GUI de pfSense, GUI de Proxmox, SSH), tunnel SSH de secours (VPN coupé), SSH direct, GUI de Proxmox directe, et sortie de pfSense (`fetch -qo - https://ifconfig.me` doit afficher l'IP additionnelle).
 
 ## 13. Comprendre les flux réseau
 
@@ -435,7 +438,7 @@ Le trafic entre l'hôte et pfSense reste dans `vmbr101`, un switch purement virt
 
 ### 13.2 Sortie Internet de pfSense (vmbr100 puis vmbr0, l'hôte est routeur)
 
-Ce trajet vaut tant que le WAN de pfSense est dans le sas. Depuis la bascule (section 12), pfSense sort directement par `vmbr0` avec l'IP failover, sans passer par le NAT de l'hôte.
+Ce trajet vaut tant que le WAN de pfSense est dans le sas. Depuis la bascule (section 12), pfSense sort directement par `vmbr0` avec l'IP additionnelle, sans passer par le NAT de l'hôte.
 
 Exemple : un ping vers `8.8.8.8` lancé depuis pfSense.
 
@@ -464,4 +467,4 @@ pfSense (WAN 10.0.0.2)        Hôte Proxmox                              Interne
 
 Sans NAT, le paquet sortirait avec une source privée (`10.0.0.2`) qu'OVH bloquerait, et Internet ne saurait pas renvoyer la réponse.
 
-Avec le sas en place, les futures VM auraient subi un double NAT (pfSense, puis l'hôte). La bascule sur l'IP failover (section 12) l'a supprimé : pfSense sort directement avec l'IP failover.
+Avec le sas en place, les futures VM auraient subi un double NAT (pfSense, puis l'hôte). La bascule sur l'IP additionnelle (section 12) l'a supprimé : pfSense sort directement avec l'IP additionnelle.

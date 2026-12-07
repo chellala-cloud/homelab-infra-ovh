@@ -1,6 +1,6 @@
-# pfSense — installation, accès à la GUI et bascule sur l'IP failover
+# pfSense — installation, accès à la GUI et bascule sur l'IP additionnelle
 
-**En cours.** pfSense est installé, accessible, et son WAN est sur l'IP failover. Le VPN WireGuard fonctionne et le sas est retiré. Il reste les VLAN.
+**En cours.** pfSense est installé, accessible, et son WAN est sur l'IP additionnelle. Le VPN WireGuard fonctionne et le sas est retiré. Les VLAN sont créés et assignés (voir [02-reseau-vlan.md](02-reseau-vlan.md)).
 
 Cette page résume ce que j'ai fait, pourquoi je l'ai fait comme ça, et ce qui s'est mal passé. Toutes les commandes sont dans le [pas-à-pas complet](03-pfsense-pas-a-pas.md). La sécurité de l'accès (tunnel SSH, clés, pare-feu OVH) est dans [04-hardening.md](04-hardening.md).
 
@@ -15,15 +15,15 @@ Cette page résume ce que j'ai fait, pourquoi je l'ai fait comme ça, et ce qui 
 | Accès à la GUI par tunnel SSH, en HTTPS | Fait |
 | Mot de passe admin changé | Fait |
 | Instantané `apres-install` de la VM | Fait |
-| Bascule du WAN sur l'IP failover (MAC virtuelle, `/32`, passerelle non locale) | Fait |
-| Pare-feu OVH de l'IP failover | Fait |
+| Bascule du WAN sur l'IP additionnelle (MAC virtuelle, `/32`, passerelle non locale) | Fait |
+| Pare-feu OVH de l'IP additionnelle | Fait |
 | Retrait du sas `vmbr100` et de son NAT | Fait |
 | VPN WireGuard (détails dans [04-hardening.md](04-hardening.md)) | Fait |
-| VLAN (DMZ, APP, DATA, MGMT) | À faire |
+| VLAN (DMZ, APP, DATA, MGMT), créés et assignés : voir [02-reseau-vlan.md](02-reseau-vlan.md) | Fait |
 
-## Le problème : installer pfSense avec une IP failover
+## Le problème : installer pfSense avec une IP additionnelle
 
-pfSense a besoin d'Internet pour terminer son installation. Mon IP failover OVH est en `/32` avec une MAC virtuelle, et la passerelle d'OVH n'est pas dans son sous-réseau. Sur ce montage, pfSense n'a donc pas d'accès Internet en direct pendant l'installation.
+pfSense a besoin d'Internet pour terminer son installation. Mon IP additionnelle OVH est en `/32` avec une MAC virtuelle, et la passerelle d'OVH n'est pas dans son sous-réseau. Sur ce montage, pfSense n'a donc pas d'accès Internet en direct pendant l'installation.
 
 ## Mon choix : un sas vNAT temporaire
 
@@ -61,7 +61,7 @@ Internet
 | Bridges sans port physique (`bridge-ports none`) | ce sont des switches virtuels privés : rien n'y entre depuis Internet |
 | Accès à la GUI par tunnel SSH | la GUI n'écoute que sur le LAN privé ; je ne l'expose jamais sur Internet |
 | NAT du sas : une règle de masquerade sur l'hôte | pfSense sort par l'hôte pendant l'installation. Je l'ai posée à la main avec `iptables` (la couche de compatibilité de nftables sous Debian). Une table nftables dédiée serait la méthode propre et persistante : elle est décrite dans le pas-à-pas |
-| Bascule sur l'IP failover ensuite | le sas n'est qu'un échafaudage pour l'installation |
+| Bascule sur l'IP additionnelle ensuite | le sas n'est qu'un échafaudage pour l'installation |
 
 ## Comment ça circule
 
@@ -94,23 +94,23 @@ Puis `https://localhost:8443`. Le premier nombre est le port ouvert sur mon PC ;
 
 Si pfSense affiche *Potential DNS Rebind attack detected*, j'ajoute `localhost` dans **System → Advanced → Admin Access → Alternate Hostnames**.
 
-## Bascule sur l'IP failover
+## Bascule sur l'IP additionnelle
 
 **Fait**, sas compris. Une fois pfSense installé, il n'a plus besoin du sas pour fonctionner en `/32`. J'ai suivi cet ordre, pour ne jamais perdre l'accès à pfSense pendant la transition :
 
 1. Instantané de la VM (`qm snapshot 100 avant-bascule`).
 2. VM arrêtée, interface WAN passée sur `vmbr0` avec la MAC virtuelle d'OVH (`qm set 100 --net0 virtio=<MAC>,bridge=vmbr0`), puis redémarrée. Le LAN reste sur `vmbr101` : mon tunnel vers la GUI n'est pas coupé.
-3. Dans la GUI : passerelle OVH créée avec **Use non-local gateway** (**System → Routing → Gateways**), WAN en `/32` sur l'IP failover, passerelle par défaut remplacée, ancienne passerelle `10.0.0.1` supprimée. La console ne permet pas cette configuration : elle refuse une passerelle hors du sous-réseau.
+3. Dans la GUI : passerelle OVH créée avec **Use non-local gateway** (**System → Routing → Gateways**), WAN en `/32` sur l'IP additionnelle, passerelle par défaut remplacée, ancienne passerelle `10.0.0.1` supprimée. La console ne permet pas cette configuration : elle refuse une passerelle hors du sous-réseau.
 4. **Block private networks** et **Block bogon networks** remis sur le WAN.
 5. Sortie Internet vérifiée : ping vers `8.8.8.8` depuis le WAN, DNS, heure (NTP) et mises à jour de pfSense.
-6. Règles du pare-feu OVH de l'IP failover créées, puis activées (voir [04-hardening.md](04-hardening.md)), puis mêmes vérifications.
+6. Règles du pare-feu OVH de l'IP additionnelle créées, puis activées (voir [04-hardening.md](04-hardening.md)), puis mêmes vérifications.
 7. VPN WireGuard installé et testé (voir [04-hardening.md](04-hardening.md)), puis sas retiré : bloc `vmbr100` supprimé de `/etc/network/interfaces` et règle de masquerade retirée (`iptables -t nat -D POSTROUTING -s 10.0.0.0/24 -o vmbr0 -j MASQUERADE`). Je garde `vmbr101`, le LAN des futures VM. J'ai ensuite retesté tous les accès : VPN, tunnel SSH, SSH direct, GUI de Proxmox directe et sortie de pfSense.
 
 ![Passerelle ovh_gw_failover en ligne, sans perte de paquets](img/03-pfsense-passerelles.png)
 
-Le double NAT a disparu avec la bascule : les VM sortiront par pfSense avec l'IP failover.
+Le double NAT a disparu avec la bascule : les VM sortiront par pfSense avec l'IP additionnelle.
 
 ## Ce qu'il reste à faire
 
-- Les VLAN : DMZ, APP, DATA, MGMT.
-- Vérifier que le SSH de pfSense est désactivé, et qu'aucune règle du WAN n'ouvre autre chose que le port de WireGuard.
+- Les adresses et les règles des VLAN : voir [02-reseau-vlan.md](02-reseau-vlan.md).
+- Vérifier que le SSH de pfSense est désactivé, et relire les règles du WAN et les règles flottantes (*Floating*).

@@ -24,7 +24,7 @@ Chaque mesure bloque un type de problème différent. Aucune ne remplace les aut
 | SSH avec l'utilisateur d'administration (clé avec shell) | PC → port 22 | règle OVH sur mon IP | administration en ligne de commande |
 | Tunnel SSH (clé dédiée) | PC → port 22 → GUI pfSense et GUI Proxmox | règle OVH sur mon IP | accès aux interfaces web |
 | GUI Proxmox directe | `IP-DU-SERVEUR:8006` | règle OVH sur mon IP + TOTP | dernier recours |
-| VPN WireGuard | PC → IP failover (UDP) → LAN | VM pfSense en marche | accès aux interfaces web, sans dépendre de mon IP |
+| VPN WireGuard | PC → IP additionnelle (UDP) → LAN | VM pfSense en marche | accès aux interfaces web, sans dépendre de mon IP |
 | Console série (SOL) et rescue OVH | manager OVH | compte OVH uniquement | secours quand le SSH ne passe plus |
 
 La console du manager OVH ne dépend ni du réseau du serveur, ni de pfSense, ni du SSH : c'est la dernière porte.
@@ -41,17 +41,21 @@ S'applique à l'IP principale du serveur (`IP-DU-SERVEUR`), celle qui donne acc�
 | 1 | Autoriser | TCP | mon IP perso | - | 22 | - |
 | 2 | Autoriser | TCP | mon IP perso | - | 8006 | - |
 | 3 | Autoriser | ICMP | tous | - | - | - |
-| 4 | Autoriser | TCP | tous | 53 | - | - |
-| 5 | Autoriser | UDP | tous | 53 | - | - |
+| 4 | Autoriser | TCP | `213.186.33.99` | 53 | - | - |
+| 5 | Autoriser | UDP | `213.186.33.99` | 53 | - | - |
 | 19 | Refuser | IPv4 | tous | - | - | - |
 
-Ce pare-feu ne suit pas les connexions (le manager précise que « established » s'appuie sur les indicateurs TCP, pas sur un suivi de session) : la règle `established` (la première) est ce qui laisse revenir les réponses TCP aux connexions lancées depuis le serveur. Pour le DNS, les deux règles avec le port source 53 (TCP et UDP) laissent revenir les réponses des résolveurs. L'ICMP autorisé permet de tester avec `ping`. La dernière règle refuse tout le reste.
+Ce pare-feu ne suit pas les connexions (le manager précise que « established » s'appuie sur les indicateurs TCP, pas sur un suivi de session) : la règle `established` (la première) est ce qui laisse revenir les réponses TCP aux connexions lancées depuis le serveur. Pour le DNS, les deux règles avec le port source 53 (TCP et UDP) laissent revenir les réponses du résolveur de l'hôte, `213.186.33.99` (celui de `/etc/resolv.conf`), et d'aucune autre adresse. L'ICMP autorisé permet de tester avec `ping`. La dernière règle refuse tout le reste.
+
+**Ce que ce pare-feu ne garantit pas.** Un scanner ordinaire (port source aléatoire, première demande de connexion) est refusé par la règle finale. Mais le filtre est grossier et sans état : il ne distingue pas une vraie réponse d'un paquet fabriqué qui en a l'allure. Un paquet portant l'indicateur ACK correspond à la règle `established` et traverse ce pare-feu, **quel que soit son port de destination**, y compris 22 et 8006 ; c'est nftables sur l'hôte qui le refuse, faute de connexion connue et d'adresse source autorisée. Les règles du port source 53 sont restreintes à l'adresse du résolveur : un paquet qui l'usurperait traverserait aussi. En IPv6, OVH ne filtre rien : nftables est alors la seule barrière. C'est la raison d'être de la seconde couche : le tri exact se fait derrière.
 
 ![Règles du pare-feu OVH de l'IP principale, interrupteur activé](img/01-ovh-firewall-ip-principale.png)
 
+**Ces deux règles du port source 53 sont redondantes chez OVH.** La documentation précise que l'Edge Network Firewall « gère uniquement le trafic réseau provenant de l'extérieur du réseau OVHcloud » ([Activer et configurer l'Edge Network Firewall](https://docs.ovhcloud.com/fr/guides/bare-metal-cloud/dedicated-servers/firewall-network)), et le résolveur de l'hôte est dans leur réseau. Je les garde, restreintes à son adresse, pour que la procédure reste valable chez un hébergeur dont le filtre amont, sans état, bloquerait aussi ces réponses. Je ne l'ai pas démontré par un test : je ne les ai pas retirées pour vérifier que la résolution fonctionne sans elles.
+
 **Vérifié** : `apt update`, la résolution DNS et la synchronisation de l'heure fonctionnent. Il n'y a pas de règle pour les réponses NTP (UDP, port source 123) : si l'heure cesse de se synchroniser, en ajouter une avant la règle de refus.
 
-**Contrôle** : l'interrupteur d'activation du pare-feu est sur « activé », pour l'IP principale et pour l'IP failover. Il est distinct de l'état des règles : une règle affichée « Actif » ne filtre rien si le pare-feu est éteint. Je le vérifie après chaque modification, et depuis un autre réseau que chez moi avec `nc -vz -w 5 IP-DU-SERVEUR 22`, qui doit se terminer par un délai dépassé.
+**Contrôle** : l'interrupteur d'activation du pare-feu est sur « activé », pour l'IP principale et pour l'IP additionnelle. Il est distinct de l'état des règles : une règle affichée « Actif » ne filtre rien si le pare-feu est éteint. Je le vérifie après chaque modification, et depuis un autre réseau que chez moi avec `nc -vz -w 5 IP-DU-SERVEUR 22`, qui doit se terminer par un délai dépassé.
 
 **Problème connu** : mon IP à la maison change de temps en temps (elle n'est pas fixe). Quand ça arrive, la règle devient fausse et je perds l'accès au serveur. Solution : le VPN WireGuard sur pfSense (voir plus bas), qui vérifie une clé au lieu de vérifier une IP. Il me sert d'accès de repli quand mon IP change ; les règles sur mon IP restent à corriger à la main pour le SSH et le port 8006 directs.
 
@@ -59,32 +63,51 @@ Ce pare-feu ne suit pas les connexions (le manager précise que « established �
 
 **Pare-feu désactivé par oubli.** Fail2ban a banni deux adresses extérieures dès son installation : des scanners avaient atteint le port 22, qui aurait dû être filtré. La cause : j'avais désactivé le pare-feu OVH pour tester une configuration, et j'avais oublié de le réactiver. Les règles étaient affichées « Actif », mais l'interrupteur du pare-feu lui-même était éteint. Les tentatives ont été retenues par les couches suivantes : mot de passe désactivé, `root` interdit, clés uniquement, Fail2ban. C'est un exemple concret de défense en profondeur : une couche éteinte par erreur, deux autres qui tiennent. Je l'ai réactivé, puis j'ai vérifié le filtrage depuis le partage de connexion de mon téléphone : les ports 22 et 8006 ne répondent plus (délai dépassé). Je contrôle désormais l'interrupteur après chaque modification.
 
-### Firewall OVH — sur l'IP failover de pfSense
+### Firewall OVH — sur l'IP additionnelle de pfSense
 
 **Fait.**
 
-Le pare-feu d'OVH est propre à chaque IP : les règles de l'IP principale ne protègent pas l'IP failover. Il faut lui créer les siennes.
+Le pare-feu d'OVH est propre à chaque IP : les règles de l'IP principale ne protègent pas l'IP additionnelle. Il faut lui créer les siennes.
 
 | Priorité | Action | Protocole | IP source | Port source | Port destination | État TCP |
 |---|---|---|---|---|---|---|
 | 0 | Autoriser | TCP | tous | - | - | established |
-| 1 | Autoriser | TCP | tous | 53 | - | - |
 | 2 | Autoriser | UDP | tous | 53 | - | - |
 | 3 | Autoriser | UDP | tous | 123 | - | - |
 | 4 | Autoriser | UDP | tous | - | `PORT-WG` | - |
 | 19 | Refuser | IPv4 | tous | - | - | - |
 
-pfSense sort par cette IP : les mêmes règles DNS que sur l'IP principale s'appliquent, plus une règle pour les réponses NTP (UDP, port source 123), car pfSense synchronise son heure auprès de serveurs extérieurs.
+pfSense sort par cette IP : une règle laisse entrer les réponses DNS (UDP, port source 53), plus une règle pour les réponses NTP (UDP, port source 123), car pfSense synchronise son heure auprès de serveurs extérieurs. Le TCP n'a pas de règle de port : ses réponses correspondent à la règle `established`.
 
-![Règles du pare-feu OVH de l'IP failover, interrupteur activé](img/02-ovh-firewall-ip-failover.png)
+![Règles du pare-feu OVH de l'IP additionnelle, interrupteur activé (capture prise avant le retrait de la règle TCP, port source 53, priorité 1)](img/02-ovh-firewall-ip-failover.png)
+
+**Mise à jour en cours.** Le tableau ci-dessus décrit la première version de ces règles (source « tous »). Les règles DNS et NTP ont depuis été restreintes à des adresses précises, et la liste définitive sera ajoutée une fois les serveurs de temps choisis.
 
 **Vérifié après l'activation** : résolution DNS, synchronisation de l'heure, mises à jour de pfSense et passerelle en ligne.
 
 **Ajouté avec le VPN** : une règle qui autorise le port UDP de WireGuard (`PORT-WG`, en destination), placée avant le refus de l'IPv4. C'est le seul port ouvert à tout Internet.
 
-**Ce qui s'est passé** : en préparant les captures d'écran de ce chapitre, j'ai constaté que les deux règles DNS de l'IP failover avaient le `53` dans la colonne **Port de destination** au lieu de **Port source** : les deux champs étaient inversés. Ces règles laissaient donc passer des requêtes vers le port 53 de pfSense, et non les **réponses** des serveurs DNS, qui partent du port source 53. Mes tests de résolution n'avaient rien montré, ce qui peut s'expliquer par le cache de pfSense ou par un résolveur interne au réseau d'OVH, que ce pare-feu ne filtre pas. C'est le contrôle visuel de la capture qui a révélé l'erreur. J'ai supprimé les deux règles et je les ai recréées avec le port source 53, puis j'ai attendu qu'elles passent à « Actif ». Pour le vérifier, `drill @1.1.1.1 example.org` depuis pfSense interroge un serveur extérieur à OVH, dont la réponse revient avec le port source 53 : elle arrive bien (`NOERROR`).
+**Ce qui s'est passé** : en préparant les captures d'écran de ce chapitre, j'ai constaté que les deux règles DNS de l'IP additionnelle avaient le `53` dans la colonne **Port de destination** au lieu de **Port source** : les deux champs étaient inversés. Ces règles laissaient donc passer des requêtes vers le port 53 de pfSense, et non les **réponses** des serveurs DNS, qui partent du port source 53. Mes tests de résolution n'avaient rien montré, ce qui peut s'expliquer par le cache de pfSense ou par un résolveur interne au réseau d'OVH, que ce pare-feu ne filtre pas. C'est le contrôle visuel de la capture qui a révélé l'erreur. J'ai supprimé les deux règles et je les ai recréées avec le port source 53, puis j'ai attendu qu'elles passent à « Actif ». Pour le vérifier, `drill @1.1.1.1 example.org` depuis pfSense interroge un serveur extérieur à OVH, dont la réponse revient avec le port source 53 : elle arrive bien (`NOERROR`).
 
 ![Réponse DNS d'un serveur extérieur reçue par pfSense après la correction](img/02b-pfsense-drill-dns.png)
+
+**Une règle inutile retirée.** Les règles DNS étaient au départ deux : TCP et UDP, port source 53. Celle du TCP est redondante. Le pare-feu d'OVH ne filtre que ce qui arrive de l'extérieur de son réseau, et il ne suit pas les connexions : il reconnaît une réponse à ses indicateurs. Chaque paquet TCP qui revient d'un serveur appartient à une connexion déjà ouverte, que la règle `established` (priorité 0) laisse passer avant d'atteindre la règle du port 53. Le UDP, lui, n'a pas d'indicateurs de connexion : seule la règle sur le port source reconnaît ses réponses. L'exemple de la documentation d'OVH ne contient d'ailleurs que « TCP established » et « UDP depuis le port source 53 ».
+
+Plutôt que de le supposer, je l'ai vérifié par un test avant et après. Depuis pfSense, `drill -t @1.1.1.1 example.org` interroge en TCP (`-t`) un serveur extérieur à OVH, dont la réponse traverse le pare-feu de l'IP additionnelle. Avec la règle TCP en place, la réponse arrive (`NOERROR`, deux adresses). J'ai supprimé la ligne TCP, port source 53, et j'ai attendu qu'elle disparaisse de la liste : la même commande répond encore `NOERROR`. Le DNS en UDP fonctionnait dans les deux cas. La règle est retirée, ce qui laisse la priorité 1 libre.
+
+L'IP principale a la même paire de règles (TCP et UDP, port source 53), restreinte à l'adresse du résolveur de l'hôte. Je ne l'ai pas testée : les règles y sont conservées.
+
+**Le DNS de pfSense cassé après la restriction des règles.** Après avoir restreint les règles du port source 53 aux deux seuls résolveurs que je voulais garder (`213.186.33.99`, celui d'OVH, et `1.1.1.1`), j'ai constaté que le résolveur de pfSense (Unbound) répondait `SERVFAIL` à chaque requête, en 0 ms. Trois tests depuis pfSense ont situé la cause :
+
+| Commande | Résultat | Lecture |
+|---|---|---|
+| `drill @213.186.33.99 zz1126b.deb.debian.org` | réponse en 34 ms | le chemin vers cette adresse fonctionne |
+| `drill @8.8.8.8 zz1126c.deb.debian.org` | `Could not send or receive` | aucune réponse d'une adresse non autorisée |
+| `drill @127.0.0.1 zz1126a.deb.debian.org` | `SERVFAIL` | le résolveur de pfSense n'obtient pas de réponse |
+
+La cause : *Enable Forwarding Mode* n'était pas coché. Unbound faisait de la résolution récursive : il interrogeait lui-même les serveurs racines, puis ceux de chaque domaine, depuis des adresses dont les réponses ne passaient plus le pare-feu sans état d'OVH. Dans ce mode, les serveurs DNS de **System → General Setup** (des serveurs publics, sans rapport avec ceux d'OVH) ne servaient d'ailleurs pas aux requêtes des machines. Le correctif tient en deux changements, avec un test entre les deux : les serveurs de *General Setup* remplacés par `213.186.33.99` et `1.1.1.1` (aucun effet visible, comme prévu), puis *Enable Forwarding Mode* coché dans **Services → DNS Resolver**.
+
+Vérification : `drill @127.0.0.1` sur un nom inexistant répond `NXDOMAIN` en 71 ms, et `drill -D @127.0.0.1 debian.org A` renvoie les signatures (`RRSIG`) avec l'indicateur `ad` : DNSSEC est validé. Mon premier essai, sans `-D`, n'affichait pas `ad` : `drill` ne demande pas les données DNSSEC par défaut, donc l'absence de l'indicateur ne prouvait rien. **Leçon** : un test de DNS doit interroger un nom jamais demandé (un nom en cache réussit sans traverser le pare-feu), et chaque réglage se change seul, avec son test.
 
 ## SSH — couper la connexion par mot de passe
 
@@ -331,7 +354,7 @@ Protège même si le mot de passe web fuite un jour.
 
 ## pfSense / VLAN
 
-**En cours.** La VM pfSense est installée, le réseau WAN est configuré à la main (temporaire). Les VLAN (DMZ/APP/DATA/MGMT) ne sont pas encore créés.
+**En cours.** La VM pfSense est installée, son WAN est sur l'IP additionnelle et son LAN sur `vmbr101`. Les quatre VLAN (DMZ, APP, DATA, MGMT) sont créés et assignés : voir [02-reseau-vlan.md](02-reseau-vlan.md).
 
 | Mesure | Statut |
 |---|---|
@@ -378,7 +401,7 @@ Le firewall OVH bloque déjà tout sauf mon IP. Donc les mesures suivantes ne so
 1. **Couper la connexion SSH par mot de passe et interdire `root`** — fait — utile si jamais quelqu'un réussit à se faire passer pour mon IP, ou si j'élargis la règle un jour
 2. **Double authentification sur l'interface web Proxmox** — fait — la seule mesure ici qui protège contre un problème qui n'a rien à voir avec le réseau (mot de passe volé par phishing par exemple)
 3. **Limites SSH et clé de tunnel restreinte** — fait — limitent ce qu'une clé volée ou un accès de tous les jours peut atteindre
-4. **Basculer le WAN de pfSense sur l'IP failover** — fait — prérequis du VPN ; le sas temporaire a été retiré après le VPN
+4. **Basculer le WAN de pfSense sur l'IP additionnelle** — fait — prérequis du VPN ; le sas temporaire a été retiré après le VPN
 5. **VPN WireGuard sur pfSense** — fait — accès par clé, indépendant de mon IP
 6. **Fail2ban** — fait — installé après le VPN, quand mon adresse du VPN est devenue utilisable dans `ignoreip`
 7. **nftables sur le serveur lui-même** — fait — règle par interface : le VPN et mon IP seulement, IPv4 et IPv6
@@ -386,9 +409,9 @@ Le firewall OVH bloque déjà tout sauf mon IP. Donc les mesures suivantes ne so
 
 ## VPN WireGuard sur pfSense
 
-**Fait.** La bascule sur l'IP failover est faite et le VPN fonctionne : j'atteins la GUI de pfSense, celle de Proxmox et le SSH de l'hôte par leurs adresses du LAN.
+**Fait.** La bascule sur l'IP additionnelle est faite et le VPN fonctionne : j'atteins la GUI de pfSense, celle de Proxmox et le SSH de l'hôte par leurs adresses du LAN.
 
-Pour que le VPN soit joignable depuis Internet, pfSense doit avoir une adresse publique : son WAN est donc passé sur l'IP failover. Pas de redirection de port (DNAT) sur l'hôte : elle obligerait à ouvrir un port UDP à tout Internet sur l'IP principale, celle que je protège pour ne laisser passer que mon IP, et elle serait jetée à la bascule.
+Pour que le VPN soit joignable depuis Internet, pfSense doit avoir une adresse publique : son WAN est donc passé sur l'IP additionnelle. Pas de redirection de port (DNAT) sur l'hôte : elle obligerait à ouvrir un port UDP à tout Internet sur l'IP principale, celle que je protège pour ne laisser passer que mon IP, et elle serait jetée à la bascule.
 
 ### Comment ça marche
 
@@ -414,7 +437,7 @@ Le tunnel est en `/24`, mais un seul client peut s'y connecter, grâce à trois 
 
 ### Ouvertures
 
-- **Pare-feu OVH de l'IP failover** : une règle UDP vers `PORT-WG`, avant le refus de l'IPv4 (voir plus haut).
+- **Pare-feu OVH de l'IP additionnelle** : une règle UDP vers `PORT-WG`, avant le refus de l'IPv4 (voir plus haut).
 - **WAN de pfSense** : `Pass`, UDP, source `Any` (mon IP change : c'est la clé qui protège), destination `WAN address`, port `PORT-WG`.
 
 ### Règles de l'interface WireGuard
@@ -557,7 +580,7 @@ table inet hote {
 | `add table inet hote` puis `flush table inet hote` | crée la table, ou la vide si elle existe : le fichier peut être rechargé sans doublons, et il ne touche pas à la table de Fail2ban |
 | `policy drop` | tout ce qui n'est pas autorisé ensuite est refusé |
 | `ct state established,related accept` | les réponses aux connexions lancées par l'hôte passent (mises à jour, NTP, session SSH ouverte) |
-| `meta l4proto { icmp, ipv6-icmp } accept` | le ping passe : pfSense surveille sa passerelle ainsi, et l'IPv6 en a besoin |
+| `meta l4proto { icmp, ipv6-icmp } accept` | accepte l'ICMP **de toute source et sur toute interface** : l'IPv6 en a besoin (découverte des voisins), et l'IPv4 s'en sert pour la découverte du MTU et le diagnostic. Ce n'est donc **pas** une barrière contre un ping venu d'une VM : seul pfSense l'arrête. (Le contrôle de la passerelle de pfSense n'a rien à voir avec cette règle : ce trafic va de la VM à la passerelle d'OVH, il ne traverse pas l'hôte.) |
 | règle de `vmbr101` | le SSH et l'interface web depuis le VPN uniquement (source `10.6.0.0/24`) : les futures VM n'atteignent pas l'hôte |
 | règle de `vmbr0` | pareil depuis mon IP publique, seconde barrière |
 
@@ -603,14 +626,14 @@ systemctl enable --now nftables-hote.service
 systemctl status nftables-hote.service
 ```
 
-J'ai choisi un service plutôt qu'une ligne `post-up` dans `/etc/network/interfaces` : la règle est chargée **avant** le réseau, donc sans fenêtre d'exposition au démarrage, et un défaut dans le fichier fait échouer le service seul, sans toucher à la configuration réseau. Je n'utilise pas non plus le service `nftables` de Debian, dont le fichier commence par `flush ruleset` : il effacerait aussi la table de Fail2ban.
+Le fichier chargé est `/etc/nftables-hote.conf` ; `/etc/nftables.conf`, celui de Debian, reste à son contenu par défaut et n'est pas utilisé : s'y tromper de fichier fait croire à tort que les règles ont disparu. J'ai choisi un service plutôt qu'une ligne `post-up` dans `/etc/network/interfaces` : la règle est chargée **avant** le réseau, donc sans fenêtre d'exposition au démarrage, et un défaut dans le fichier fait échouer le service seul, sans toucher à la configuration réseau. Je n'utilise pas non plus le service `nftables` de Debian, dont le fichier commence par `flush ruleset` : il effacerait aussi la table de Fail2ban.
 
 ### Quand mon IP change
 
 Mon IP apparaît à trois endroits : les deux règles du pare-feu OVH (ports 22 et 8006) et `MON_IP` dans ce fichier. Le VPN, lui, ne dépend pas de mon IP :
 
 1. Je connecte le VPN (`wg-quick up lab`) et j'ouvre une session SSH sur `192.168.100.2`.
-2. Je corrige `MON_IP` dans `/etc/nftables-hote.conf`, puis `systemctl restart nftables-hote.service`.
+2. Je corrige `MON_IP` dans `/etc/nftables-hote.conf`, je contrôle la syntaxe sans rien charger (`sudo nft -c -f /etc/nftables-hote.conf` : aucune sortie veut dire que c'est correct), puis je l'applique avec `sudo nft -f /etc/nftables-hote.conf`. Le fichier commence par `add table` et `flush table` : le chargement est atomique, tout est appliqué ou rien ne change. Je n'utilise pas `systemctl restart nftables-hote.service` : son arrêt supprime la table (`ExecStop`), donc l'hôte resterait sans règles le temps du rechargement, ou pour de bon si le fichier contenait une erreur.
 3. Je corrige les deux règles dans le manager OVH.
 
 ### Ce qui s'est passé

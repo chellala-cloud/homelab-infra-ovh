@@ -1,6 +1,6 @@
 # Guide d'installation de Proxmox VE sur serveur dédié OVHcloud
 
-Ce guide détaille l'installation initiale de l'hyperviseur Proxmox VE 9 via le template officiel OVHcloud, avec un accès d'administration sécurisé par tunnel SSH (bootstrap) pour garantir une IP principale 100 % étanche.
+Ce guide détaille l'installation initiale de l'hyperviseur Proxmox VE 9 via le template officiel OVHcloud, avec un accès d'administration par tunnel SSH le temps de l'installation (bootstrap). Le durcissement qui suit est décrit dans [04-hardening.md](04-hardening.md).
 
 ## 1. Contexte matériel & Spécifications
 
@@ -49,6 +49,8 @@ Sur l'IP principale de ton serveur dédié :
 - **Règle 1 (Refuser)** : Refuser tout le reste (DROP)
 - Activer le pare-feu
 
+Cette liste est le minimum de départ. Elle bloquerait aussi les réponses aux connexions que le serveur lance vers l'extérieur (les mises à jour, par exemple), faute de règle `established` : la liste complète est dans [04-hardening.md](04-hardening.md).
+
 
 ### B. Établissement du tunnel SSH depuis ton poste local
 
@@ -57,6 +59,8 @@ Pour accéder à l'IHM web Proxmox de façon sécurisée, encapsule le trafic We
 ```bash
 ssh -L 8006:127.0.0.1:8006 root@<IP_PRINCIPALE_OVH>
 ```
+
+Ce tunnel passe par `root` le temps de l'installation. `root` est ensuite interdit en SSH et remplacé par un utilisateur d'administration : voir [04-hardening.md](04-hardening.md).
 
 ### C. Vérifications système initiales (en CLI)
 
@@ -79,34 +83,14 @@ L'authentification par clé SSH ne permet pas de se connecter directement à l'I
 passwd
 ```
 
-## 5. Configuration de l'interface réseau interne (vmbr1)
+## 5. Réseau interne
 
-L'IHM de Proxmox est désormais accessible de manière sécurisée sur ton navigateur à l'adresse `https://localhost:8006` (via le tunnel SSH).
-
-### Création du bridge virtuel (vmbr1)
-
-1. Dans l'IHM Proxmox, sélectionner le nœud `proxmox-ovh` dans le menu de gauche
-2. Naviguer vers **Système → Réseau**
-3. Cliquer sur **Créer → Linux Bridge** et renseigner les champs suivants :
-   - **Name** : `vmbr1`
-   - **IPv4/CIDR** : (laisser vide — Proxmox ne porte pas d'IP sur ce bridge)
-   - **Bridge ports** : (laisser vide — bridge purement virtuel, non rattaché à une carte physique)
-   - **VLAN aware** : coché (indispensable pour le trunk VLANs 10/20/30/40 de pfSense)
-4. Cliquer sur **Créer**
-5. Cliquer sur **Apply Configuration** en haut de la page pour appliquer la modification à chaud
-
-### Validation en CLI
-
-Vérifier que le bridge est bien actif en session SSH :
-
-```bash
-ip a | grep vmbr1
-```
+La première version de ce guide décrivait ici un bridge `vmbr1`, sans adresse. Le réseau interne réel est le bridge `vmbr101` (mode VLAN, hôte en `192.168.100.2/24`), précédé d'un bridge temporaire `vmbr100` aujourd'hui retiré : voir [03-pfsense.md](03-pfsense.md) et [02-reseau-vlan.md](02-reseau-vlan.md).
 
 **Avertissement** : ne jamais modifier ou supprimer `vmbr0`. Il est rattaché à la carte réseau physique et porte l'IP principale du serveur dédié.
 
 ## Pièges évités & Rappels
 
 - **Faux affichage JBOD** : ne pas se fier au libellé du menu déroulant OVH. Toujours valider la présence du RAID 1 via le tableau de partitionnement et la commande `zpool status`.
-- **Étanchéité du port 8006** : l'IHM Web Proxmox ne doit être joignable qu'au travers de `https://localhost:8006` via le tunnel SSH en phase de bootstrap, puis via `https://10.10.40.254:8006` après la mise en place du VPN WireGuard sur le VLAN 40 (MGMT).
+- **Étanchéité du port 8006** : l'IHM Web Proxmox ne doit être joignable qu'au travers de `https://localhost:8006` via le tunnel SSH en phase de bootstrap, puis via `https://192.168.100.2:8006` par le VPN WireGuard de pfSense (l'hôte reste dans son propre réseau, hors des VLAN : voir [02-reseau-vlan.md](02-reseau-vlan.md)).
 - **Application du réseau** : la création d'un bridge dans l'IHM Proxmox reste inactive tant que le bouton "Apply Configuration" n'a pas été cliqué.

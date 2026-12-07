@@ -6,7 +6,7 @@
 ![Licence](https://img.shields.io/badge/License-MIT-blue.svg)
 
 > **Projet de déploiement d'une infrastructure d'entreprise sécurisée sur serveur dédié OVHcloud.**  
-> Ce dépôt documente l'architecture réseau complète : segmentation par VLANs sous pfSense (Routed Bridge), filtrage applicatif (Traefik, WAF, CrowdSec), durcissement système et observabilité.
+> Ce dépôt documente l'architecture réseau complète : segmentation par VLANs sous pfSense, filtrage applicatif (Traefik, WAF, CrowdSec), durcissement système et observabilité.
 
 ---
 
@@ -16,7 +16,7 @@ Architecture cible :
 
 ```mermaid
 graph TD
-    Internet[Internet / IP Additionnelle OVH] -->|vMAC OVH| VMBR0[vmbr0 - Bridge WAN L2]
+    Internet[Internet / IP additionnelle OVH] -->|vMAC OVH| VMBR0[vmbr0 - Bridge WAN L2]
 
     subgraph Proxmox [Hôte Proxmox VE]
         VMBR0 -->|WAN| PFSENSE[VM pfSense]
@@ -49,13 +49,18 @@ graph TD
 | :--- | :--- |
 | Serveur Proxmox installé et accès sécurisé (pare-feu OVH, SSH par clé, double authentification) | Fait |
 | pfSense installé et accessible par tunnel SSH, sur un réseau d'installation temporaire | Fait |
-| Bascule du WAN de pfSense sur l'IP Additional (vMAC OVH), avec son pare-feu OVH | Fait |
+| Bascule du WAN de pfSense sur l'IP additionnelle (anciennement « IP failover » chez OVH), avec sa vMAC et son pare-feu OVH | Fait |
 | VPN WireGuard (un seul client autorisé : mon PC) | Fait |
-| VLAN, reverse proxy, WAF, CrowdSec | À faire |
+| Pare-feu de l'hôte (nftables), SSH durci, Fail2ban, test de redémarrage | Fait |
+| Pont VLAN-aware, quatre VLAN créés et assignés dans pfSense, règles de base (DNS, heure, mises à jour) | Fait |
+| DNS de pfSense (transmission, DNSSEC) et heure vérifiés | Fait |
+| Première VM dans le VLAN APP (20) | En cours : tests de DNS, d'heure et de mises à jour à terminer |
+| Pare-feu OVH de l'IP additionnelle : règles DNS et NTP restreintes | En cours |
+| Reverse proxy, WAF, CrowdSec | À faire |
 | Application hébergée | À choisir |
 | Sauvegarde et supervision | À faire |
 
-pfSense a besoin d'Internet pour s'installer, alors que l'IP Additional d'OVH n'a pas d'accès direct à la passerelle. Je l'ai donc installé d'abord derrière un **sas NAT temporaire** sur l'hôte, puis j'ai basculé son WAN sur l'IP Additional. Le sas a été retiré une fois le VPN validé. Le raisonnement et les incidents sont dans [docs/03-pfsense.md](docs/03-pfsense.md).
+pfSense a besoin d'Internet pour s'installer, alors que l'IP additionnelle d'OVH n'a pas d'accès direct à la passerelle. Je l'ai donc installé d'abord derrière un **sas NAT temporaire** sur l'hôte, puis j'ai basculé son WAN sur l'IP additionnelle. Le sas a été retiré une fois le VPN validé. Le raisonnement et les incidents sont dans [docs/03-pfsense.md](docs/03-pfsense.md).
 
 ---
 
@@ -73,7 +78,7 @@ pfSense a besoin d'Internet pour s'installer, alors que l'IP Additional d'OVH n'
 
 ## Segmentation réseau
 
-pfSense est le point d'entrée unique du réseau, configuré en architecture **Routed Bridge** (spécificité OVHcloud : l'IP Additional est associée à une vMAC attribuée à la carte réseau virtuelle de pfSense, qui assure le routage et le filtrage interne vers chaque VM).
+Deux adresses publiques mènent au serveur, par deux portes distinctes : l'IP principale mène à l'hôte Proxmox (filtrée par le pare-feu OVH et par nftables), l'IP additionnelle mène à pfSense, qui porte le VPN et protège les machines virtuelles. pfSense n'est donc pas devant l'hôte : c'est la porte des VM. Son WAN est branché sur le pont `vmbr0`, avec la MAC virtuelle (vMAC) qu'OVH associe à l'IP additionnelle ; pfSense assure ensuite le routage et le filtrage vers chaque VM.
 
 Quatre VLANs séparent les rôles par fonction, et l'hôte Proxmox reste dans son propre réseau (`192.168.100.0/24`), sans adresse dans les VLAN :
 
@@ -93,7 +98,7 @@ Le plan d'adressage, la place de l'hôte et les règles de filtrage inter-VLAN s
 * **Firewall / Routeur / DNS — pfSense :** 
   * Filtrage réseau L3/L4, NAT sortant, routage inter-VLAN strict.
   * Serveur **VPN WireGuard** pour l'accès d'administration au LAN, au VLAN MGMT et à l'IHM Proxmox (`:8006`). Un tunnel SSH par clé dédiée reste en secours.
-  * Service **Unbound DNS (Split-Horizon)** pour la résolution directe des noms de domaine internes sans passer par le WAN (évite le Hairpin NAT). Configuration détaillée : [docs/03-pfsense.md](docs/03-pfsense.md).
+  * Résolveur **Unbound DNS** en mode transmission vers deux résolveurs (celui d'OVH et `1.1.1.1`), avec validation DNSSEC, pour les machines des VLAN. La résolution des noms internes (zone locale) reste à faire. Le réglage et l'incident qui l'a motivé sont décrits dans [docs/04-hardening.md](docs/04-hardening.md).
 
 * **Reverse Proxy & Edge Security (VLAN DMZ) :** 
   * **Traefik :** Gestion SSL/TLS automatique (Let's Encrypt), routage dynamique vers les conteneurs/VMs internes.
@@ -111,12 +116,12 @@ Le plan d'adressage, la place de l'hôte et les règles de filtrage inter-VLAN s
 
 Plusieurs couches de sécurité indépendantes, chacune répondant à un besoin spécifique :
 
-* **Pare-feu OVH (Edge Network Firewall) :** N'autorise l'accès au SSH et à l'interface Proxmox que depuis mon IP, avant même que le trafic n'atteigne le serveur.
+* **Pare-feu OVH (Edge Network Firewall) :** Filtre grossier, sans état et en IPv4 seulement : il ouvre le SSH et l'interface Proxmox à mon IP et refuse le reste, mais laisse passer les paquets qui ressemblent à des réponses (indicateur ACK, port source 53). Le tri exact est fait ensuite par nftables.
 * **pfSense / VLANs :** Isolation réseau L2/L3 et filtrage inter-VLAN strict.
-* **nftables (sur l'hôte et sur chaque VM) :** Pare-feu local filtrant strictement les flux entrants/sortants. Sur l'hôte, une table nftables ne laisse passer le SSH et l'interface web que depuis le VPN et mon IP, en IPv4 et en IPv6 : le pare-feu OVH ne filtre que l'IPv4.
-* **CrowdSec :** Détection d'intrusions et bannissement automatique comportemental.
+* **nftables (sur l'hôte ; prévu sur chaque VM) :** Pare-feu local filtrant les flux entrants. Sur l'hôte, une table nftables ne laisse passer le SSH et l'interface web que depuis le VPN et mon IP, en IPv4 et en IPv6 : le pare-feu OVH ne filtre que l'IPv4.
+* **CrowdSec (prévu) :** Détection d'intrusions et bannissement automatique comportemental.
 * **Fail2ban (sur l'hôte) :** Bannissement des IP qui échouent trop de fois à se connecter, avec des durées croissantes pour les récidivistes et un blocage par nftables.
-* **WAF (sur Traefik) :** Filtrage applicatif contre les injections SQL, XSS et failles OWASP Top 10.
+* **WAF (prévu, sur Traefik) :** Filtrage applicatif contre les injections SQL, XSS et failles OWASP Top 10.
 * **SSH durci :** Authentification par clé uniquement, mot de passe désactivé, connexion `root` interdite (utilisateur d'administration dédié avec `sudo`), limites sur les tentatives et les redirections de ports, journalisation de la clé utilisée à chaque connexion. La configuration effective est contrôlée avec `sshd -T`, car un fichier de cloud-init peut contredire `sshd_config`.
 * **Tunnel SSH par clé dédiée :** Clé sans shell, limitée aux interfaces web de pfSense et de Proxmox.
 * **Double authentification (TOTP) :** Sur l'interface web de Proxmox.
@@ -127,8 +132,8 @@ Détail des règles de durcissement : [docs/04-hardening.md](docs/04-hardening.m
 
 ## Sauvegarde et observabilité
 
-* **Sauvegarde :** Règle 3-2-1-1-0 (3 copies, 2 supports, 1 hors site, 1 immuable, 0 erreur après test), via Proxmox Backup Server ou Borgbackup/Restic selon l'arbitrage documenté.
-* **Supervision :** Prometheus + Grafana + Alertmanager pour les métriques et alertes, logs centralisés.
+* **Sauvegarde (prévue) :** Règle 3-2-1-1-0 (3 copies, 2 supports, 1 hors site, 1 immuable, 0 erreur après test), via Proxmox Backup Server ou Borgbackup/Restic (choix à faire).
+* **Supervision (prévue) :** Prometheus + Grafana + Alertmanager pour les métriques et alertes, logs centralisés.
 
 ---
 
@@ -147,9 +152,9 @@ Ces écarts avec une architecture pleinement HA sont volontairement documentés 
 
 ## Documentation complète
 
-* [docs/01-architecture.md](docs/01-architecture.md)
+* [docs/00-installation-proxmox.md](docs/00-installation-proxmox.md) — installation de Proxmox sur le serveur dédié OVHcloud et accès initial par tunnel SSH.
 * [docs/02-reseau-vlan.md](docs/02-reseau-vlan.md)
-* [docs/03-pfsense.md](docs/03-pfsense.md) — installation de pfSense, sas NAT temporaire, accès à la GUI, bascule sur l'IP Additional. Le pas-à-pas complet est dans [docs/03-pfsense-pas-a-pas.md](docs/03-pfsense-pas-a-pas.md).
+* [docs/03-pfsense.md](docs/03-pfsense.md) — installation de pfSense, sas NAT temporaire, accès à la GUI, bascule sur l'IP additionnelle. Le pas-à-pas complet est dans [docs/03-pfsense-pas-a-pas.md](docs/03-pfsense-pas-a-pas.md).
 * [docs/04-hardening.md](docs/04-hardening.md) — sécurité : pare-feu OVH, SSH, tunnel, double authentification, secours.
 * [docs/06-adr-migration-ovh.md](docs/06-adr-migration-ovh.md) — pourquoi ce projet succède à la version lab (8 Go RAM) et ce qui a changé.
 
@@ -158,9 +163,9 @@ Ces écarts avec une architecture pleinement HA sont volontairement documentés 
 ## Stack technique
 
 * **Hyperviseur :** Proxmox VE 9
-* **Réseau & Sécurité :** pfSense (Routed Bridge, Unbound DNS, WireGuard)
+* **Réseau & Sécurité :** pfSense (Unbound DNS, WireGuard)
 * **Reverse Proxy & WAF :** Traefik, Coraza WAF, CrowdSec
-* **Web & Data :** Apache, PHP, MariaDB (application à choisir)
+* **Web & Data :** application à choisir : la pile (serveur web, PHP, moteur de base de données) en découle
 * **Système :** Debian, nftables, OpenSSH durci, Fail2ban
 * **Supervision & Sauvegarde :** Prometheus, Grafana, Proxmox Backup Server / Borgbackup
 
@@ -169,6 +174,7 @@ Ces écarts avec une architecture pleinement HA sont volontairement documentés 
 ## Roadmap
 
 * [x] Retrait du sas NAT temporaire
+* [x] Pont VLAN-aware, quatre VLAN et règles de base dans pfSense
 * [ ] Choix et déploiement de l'application hébergée (VLAN APP et DATA)
 * [ ] VPN site-à-site vers une seconde machine (Windows Server / Active Directory)
 * [ ] Automatisation de la configuration (Ansible)
@@ -179,6 +185,6 @@ Ces écarts avec une architecture pleinement HA sont volontairement documentés 
 
 ## Auteur & Contact
 
-* **GitHub :** (https://github.com/chellala-cloud)
-* **LinkedIn :** (https://www.linkedin.com/in/amina-hamza33)
+* **GitHub :** [chellala-cloud](https://github.com/chellala-cloud)
+* **LinkedIn :** [amina-hamza33](https://www.linkedin.com/in/amina-hamza33)
 * **Projet :** Conçu et documenté dans le cadre de mon portfolio technique Systems & Networks.

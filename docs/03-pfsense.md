@@ -1,6 +1,6 @@
 # pfSense — installation, accès à la GUI et bascule sur l'IP additionnelle
 
-**En cours.** pfSense est installé, accessible, et son WAN est sur l'IP additionnelle. Le VPN WireGuard fonctionne et le sas est retiré. Les VLAN sont créés et assignés (voir [02-reseau-vlan.md](02-reseau-vlan.md)).
+**En cours.** pfSense est installé, accessible, et son WAN est sur l'IP additionnelle. Le VPN WireGuard fonctionne et le sas est retiré. Les VLAN sont créés et assignés, dont le VLAN 50 SERVICES qui héberge le cache de paquets ; APP (20) et SERVICES (50) ont leur passerelle et sont testés avec une VM (voir [02-reseau-vlan.md](02-reseau-vlan.md) et [05-cache-apt.md](05-cache-apt.md)).
 
 Cette page résume ce que j'ai fait, pourquoi je l'ai fait comme ça, et ce qui s'est mal passé. Toutes les commandes sont dans le [pas-à-pas complet](03-pfsense-pas-a-pas.md). La sécurité de l'accès (tunnel SSH, clés, pare-feu OVH) est dans [04-hardening.md](04-hardening.md).
 
@@ -19,7 +19,8 @@ Cette page résume ce que j'ai fait, pourquoi je l'ai fait comme ça, et ce qui 
 | Pare-feu OVH de l'IP additionnelle | Fait |
 | Retrait du sas `vmbr100` et de son NAT | Fait |
 | VPN WireGuard (détails dans [04-hardening.md](04-hardening.md)) | Fait |
-| VLAN (DMZ, APP, DATA, MGMT), créés et assignés : voir [02-reseau-vlan.md](02-reseau-vlan.md) | Fait |
+| VLAN (DMZ, APP, DATA, MGMT, SERVICES), créés et assignés : voir [02-reseau-vlan.md](02-reseau-vlan.md) | Fait |
+| Cache de paquets dans le VLAN SERVICES : voir [05-cache-apt.md](05-cache-apt.md) | Fait |
 
 ## Le problème : installer pfSense avec une IP additionnelle
 
@@ -112,5 +113,5 @@ Le double NAT a disparu avec la bascule : les VM sortiront par pfSense avec l'IP
 
 ## Ce qu'il reste à faire
 
-- Les adresses et les règles des VLAN : voir [02-reseau-vlan.md](02-reseau-vlan.md).
-- Vérifier que le SSH de pfSense est désactivé, et relire les règles du WAN et les règles flottantes (*Floating*).
+- Les règles de l'application entre VLAN : voir [02-reseau-vlan.md](02-reseau-vlan.md).
+- Relire les règles du WAN et les règles flottantes (*Floating*). Le SSH de pfSense est vérifié désactivé (case *Enable Secure Shell* décochée, voir [04-hardening.md](04-hardening.md)).

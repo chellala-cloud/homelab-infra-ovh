@@ -69,21 +69,31 @@ Ce pare-feu ne suit pas les connexions (le manager précise que « established �
 
 Le pare-feu d'OVH est propre à chaque IP : les règles de l'IP principale ne protègent pas l'IP additionnelle. Il faut lui créer les siennes.
 
-| Priorité | Action | Protocole | IP source | Port source | Port destination | État TCP |
-|---|---|---|---|---|---|---|
-| 0 | Autoriser | TCP | tous | - | - | established |
-| 2 | Autoriser | UDP | tous | 53 | - | - |
-| 3 | Autoriser | UDP | tous | 123 | - | - |
-| 4 | Autoriser | UDP | tous | - | `PORT-WG` | - |
-| 19 | Refuser | IPv4 | tous | - | - | - |
+Règles en place :
 
-pfSense sort par cette IP : une règle laisse entrer les réponses DNS (UDP, port source 53), plus une règle pour les réponses NTP (UDP, port source 123), car pfSense synchronise son heure auprès de serveurs extérieurs. Le TCP n'a pas de règle de port : ses réponses correspondent à la règle `established`.
+| Priorité | Action | Protocole | IP source | Port source | Port destination | État TCP | Rôle |
+|---|---|---|---|---|---|---|---|
+| 0 | Autoriser | TCP | tous | - | - | established | réponses TCP aux connexions lancées par pfSense |
+| 1 | Autoriser | UDP | `213.186.33.99/32` | 53 | - | - | réponses du résolveur DNS d'OVH |
+| 2 | Autoriser | UDP | `1.1.1.1/32` | 53 | - | - | réponses du second résolveur DNS |
+| 3 | Autoriser | UDP | `213.251.128.249/32` | 123 | - | - | réponses du premier serveur de temps |
+| 4 | Autoriser | UDP | tous | - | `PORT-WG` | - | VPN WireGuard, seul port ouvert à tout Internet |
+| 5 | Autoriser | UDP | `145.238.80.83/32` | 123 | - | - | réponses du second serveur de temps |
+| 19 | Refuser | IPv4 | tous | - | - | - | tout le reste |
 
-![Règles du pare-feu OVH de l'IP additionnelle, interrupteur activé (capture prise avant le retrait de la règle TCP, port source 53, priorité 1)](img/02-ovh-firewall-ip-failover.png)
+pfSense sort par cette IP. Le TCP n'a pas de règle de port : ses réponses correspondent à la règle `established`. L'UDP n'a pas d'indicateurs de connexion : seule une règle sur le port source reconnaît ses réponses, d'où une règle par serveur DNS (port source 53) et par serveur de temps (port source 123). Chaque règle est restreinte à l'adresse `/32` d'un serveur choisi : une réponse qui viendrait d'une autre adresse est refusée. Les deux adresses DNS sont celles déclarées dans pfSense (voir plus bas, « Le DNS de pfSense cassé après la restriction des règles »). Les numéros de priorité ne suivent pas le type de règle (la règle 4 est celle du VPN, entre les deux règles NTP) : seul compte qu'elles soient toutes avant le refus final.
 
-**Mise à jour en cours.** Le tableau ci-dessus décrit la première version de ces règles (source « tous »). Les règles DNS et NTP ont depuis été restreintes à des adresses précises, et la liste définitive sera ajoutée une fois les serveurs de temps choisis.
+**Pas d'ICMP.** Aucune règle n'autorise l'ICMP sur cette IP : un `ping` vers l'IP additionnelle depuis Internet n'aboutit pas, et c'est voulu. Le VPN se teste avec un handshake (`wg show`), pas avec un ping.
 
-**Vérifié après l'activation** : résolution DNS, synchronisation de l'heure, mises à jour de pfSense et passerelle en ligne.
+![Règles définitives du pare-feu OVH de l'IP additionnelle : DNS et NTP restreints à des adresses précises, WireGuard, refus final](img/02c-ovh-firewall-ip-additionnelle-finale.png)
+
+**Historique.** La première version de ces règles laissait passer les réponses DNS et NTP de toute source (« tous »), avec une règle TCP port source 53 en priorité 1. Elle est visible sur la capture ci-dessous, conservée pour l'historique ; les sections suivantes racontent comment on est arrivé à la version définitive.
+
+![Première version des règles du pare-feu OVH de l'IP additionnelle, interrupteur activé (sources « tous », règle TCP port source 53 encore présente)](img/02-ovh-firewall-ip-failover.png)
+
+**Vérifié après l'activation** : résolution DNS, synchronisation de l'heure, mises à jour de pfSense et passerelle en ligne. Depuis la restriction des règles, le DNS et l'heure des VM du VLAN APP, qui passent par pfSense, ont aussi été testés avec succès (voir [02-reseau-vlan.md](02-reseau-vlan.md)).
+
+⚠ **Non testé** : je n'ai pas vérifié que pfSense synchronise son heure avec **chacun** des deux serveurs de temps (par exemple en coupant l'un des deux). **Status → NTP** montre l'état de chaque serveur.
 
 **Ajouté avec le VPN** : une règle qui autorise le port UDP de WireGuard (`PORT-WG`, en destination), placée avant le refus de l'IPv4. C'est le seul port ouvert à tout Internet.
 
@@ -93,7 +103,7 @@ pfSense sort par cette IP : une règle laisse entrer les réponses DNS (UDP, por
 
 **Une règle inutile retirée.** Les règles DNS étaient au départ deux : TCP et UDP, port source 53. Celle du TCP est redondante. Le pare-feu d'OVH ne filtre que ce qui arrive de l'extérieur de son réseau, et il ne suit pas les connexions : il reconnaît une réponse à ses indicateurs. Chaque paquet TCP qui revient d'un serveur appartient à une connexion déjà ouverte, que la règle `established` (priorité 0) laisse passer avant d'atteindre la règle du port 53. Le UDP, lui, n'a pas d'indicateurs de connexion : seule la règle sur le port source reconnaît ses réponses. L'exemple de la documentation d'OVH ne contient d'ailleurs que « TCP established » et « UDP depuis le port source 53 ».
 
-Plutôt que de le supposer, je l'ai vérifié par un test avant et après. Depuis pfSense, `drill -t @1.1.1.1 example.org` interroge en TCP (`-t`) un serveur extérieur à OVH, dont la réponse traverse le pare-feu de l'IP additionnelle. Avec la règle TCP en place, la réponse arrive (`NOERROR`, deux adresses). J'ai supprimé la ligne TCP, port source 53, et j'ai attendu qu'elle disparaisse de la liste : la même commande répond encore `NOERROR`. Le DNS en UDP fonctionnait dans les deux cas. La règle est retirée, ce qui laisse la priorité 1 libre.
+Plutôt que de le supposer, je l'ai vérifié par un test avant et après. Depuis pfSense, `drill -t @1.1.1.1 example.org` interroge en TCP (`-t`) un serveur extérieur à OVH, dont la réponse traverse le pare-feu de l'IP additionnelle. Avec la règle TCP en place, la réponse arrive (`NOERROR`, deux adresses). J'ai supprimé la ligne TCP, port source 53, et j'ai attendu qu'elle disparaisse de la liste : la même commande répond encore `NOERROR`. Le DNS en UDP fonctionnait dans les deux cas. La règle est retirée, ce qui a libéré la priorité 1 (reprise ensuite par la règle UDP du résolveur d'OVH).
 
 L'IP principale a la même paire de règles (TCP et UDP, port source 53), restreinte à l'adresse du résolveur de l'hôte. Je ne l'ai pas testée : les règles y sont conservées.
 
@@ -360,8 +370,12 @@ Protège même si le mot de passe web fuite un jour.
 |---|---|
 | Mot de passe admin changé | Fait |
 | GUI en HTTPS (port 443), accessible depuis le LAN uniquement, par le tunnel SSH | Fait |
-| SSH de pfSense désactivé (ou par clé uniquement, jamais sur le WAN) | À vérifier : désactivé par défaut, à confirmer dans System → Advanced → Admin Access → Secure Shell |
+| SSH de pfSense désactivé (ou par clé uniquement, jamais sur le WAN) | Fait : vérifié dans System → Advanced → Admin Access, la case *Enable Secure Shell* est décochée |
 | Règles du WAN : rien d'ouvert sauf le port UDP de WireGuard | Fait : seul le port UDP de WireGuard est ouvert |
+
+![Section Secure Shell de pfSense : la case Enable Secure Shell est décochée, le service SSH est arrêté](img/10-pfsense-ssh-desactive.png)
+
+Le champ *SSH port* affiche `22` en grisé : c'est la valeur par défaut, utilisée seulement si le service est activé. Case décochée, pfSense n'écoute pas en SSH, ni sur le LAN ni sur le WAN.
 
 La GUI n'écoute que sur le LAN privé : aucune route d'Internet n'y mène. Je n'y accède que par le tunnel SSH.
 
@@ -405,7 +419,8 @@ Le firewall OVH bloque déjà tout sauf mon IP. Donc les mesures suivantes ne so
 5. **VPN WireGuard sur pfSense** — fait — accès par clé, indépendant de mon IP
 6. **Fail2ban** — fait — installé après le VPN, quand mon adresse du VPN est devenue utilisable dans `ignoreip`
 7. **nftables sur le serveur lui-même** — fait — règle par interface : le VPN et mon IP seulement, IPv4 et IPv6
-8. **Vérifier que le SSH de pfSense est désactivé** — à faire
+8. **Vérifier que le SSH de pfSense est désactivé** — fait — case *Enable Secure Shell* décochée
+9. **Restreindre les règles DNS et NTP du pare-feu OVH de l'IP additionnelle** — fait — une règle par serveur, en `/32`
 
 ## VPN WireGuard sur pfSense
 
@@ -449,8 +464,9 @@ Source fixée à `10.6.0.2/32`, jamais à l'alias *WireGuard subnets*, qui couvr
 | GUI pfSense | `192.168.100.1` | TCP 443 |
 | GUI Proxmox | `192.168.100.2` | TCP 8006 |
 | SSH de l'hôte | `192.168.100.2` | TCP 22 |
+| SSH des VM | alias `RESEAUX_LAB` (les réseaux des VLAN, voir [02-reseau-vlan.md](02-reseau-vlan.md)) | TCP 22 |
 
-![Les trois règles de l'interface WireGuard : source 10.6.0.2 seulement, destinations et ports précis](img/05b-wireguard-regles.png)
+![Les trois premières règles de l'interface WireGuard : source 10.6.0.2 seulement, destinations et ports précis (capture prise avant l'ajout de la règle SSH vers les VLAN)](img/05b-wireguard-regles.png)
 
 ### Route sur l'hôte Proxmox
 

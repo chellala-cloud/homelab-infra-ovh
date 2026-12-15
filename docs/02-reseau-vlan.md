@@ -1,6 +1,6 @@
 # Réseau interne : VLAN et règles entre VLAN
 
-**Conception faite, mise en œuvre en cours.** Le pont est en mode VLAN et les quatre VLAN sont créés et assignés dans pfSense, avec les règles de base. Cette page fixe le plan d'adressage, la place de l'hôte et les flux autorisés ; l'état de chaque étape est dans le tableau « Mise en œuvre ».
+**Conception faite, mise en œuvre en cours.** Le pont est en mode VLAN et les cinq VLAN sont créés et assignés dans pfSense, avec les règles de base. Une première VM tourne dans le VLAN APP, et un cache de paquets dans le VLAN SERVICES sert ses mises à jour. Cette page fixe le plan d'adressage, la place de l'hôte et les flux autorisés ; l'état de chaque étape est dans le tableau « Mise en œuvre ».
 
 ## Principe : un VLAN par rôle, pas par application
 
@@ -15,6 +15,7 @@ Je découpe le réseau selon ce que fait une machine (entrée, application, donn
 | **20** | APP : serveur web | `10.10.20.0/24` | `10.10.20.1` |
 | **30** | DATA : base de données | `10.10.30.0/24` | `10.10.30.1` |
 | **40** | MGMT : sauvegarde, supervision, poste d'administration | `10.10.40.0/24` | `10.10.40.1` |
+| **50** | SERVICES : services d'infrastructure, dont le cache de paquets (`10.10.50.10`) | `10.10.50.0/24` | `10.10.50.1` |
 | (VPN) | WireGuard, mon PC | `10.6.0.0/24` | pfSense `10.6.0.1` |
 
 L'identifiant du VLAN est aussi le troisième octet de son réseau : `10.10.<id>.0/24`. Les plages ne chevauchent ni le réseau hyperviseur ni celui du VPN.
@@ -55,7 +56,9 @@ Ce tableau liste des **services**, pas des machines : MGMT est un VLAN, qui peut
 | MGMT | réseau hyperviseur | oui, en initiateur | 9100 et 8006 (supervision) |
 | Réseau hyperviseur (hôte) | MGMT | oui, en initiateur | 8007 (sauvegarde) |
 | VPN (`10.6.0.2`) | VLAN et réseau hyperviseur | oui | SSH, interface de l'hôte (8006), interface de pfSense |
-| DMZ, APP, DATA | Internet | restreint | mises à jour seulement |
+| VLAN du groupe `LAB` (DMZ, APP, DATA, MGMT) | cache de paquets (`10.10.50.10`, VLAN SERVICES) | oui | TCP 3142 |
+| Cache de paquets | Internet, sauf `RESEAUX_PRIVES` | oui | TCP 80 et 443 |
+| DMZ, APP, DATA | Internet | **non** : les mises à jour passent par le cache | |
 | **DMZ, APP, DATA** | **réseau hyperviseur** | **non** | |
 | Tout le reste | | non | |
 
@@ -94,9 +97,9 @@ Je ne l'ajoute que pour MGMT : les autres VLAN n'ont aucune raison de parler à 
 |---|---|
 | 1. nftables sur l'hôte : fermer les ports 22 et 8006 aux sources autres que le VPN et mon IP | **fait**, voir `04-hardening.md` |
 | 2. Passer `vmbr101` en mode VLAN, sans toucher à l'adresse de l'hôte | **fait**, détaillé ci-dessous |
-| 3. Dans pfSense : créer les VLAN 10 à 40 sur l'interface LAN, les assigner, leur donner leur passerelle | VLAN créés et assignés, **adresses à faire** |
-| 4. Écrire les règles entre VLAN, en refus par défaut, puis les tester une à une | règles de base et SSH du VPN **faites**, flux de l'application **à faire** |
-| 5. Créer les VM, chacune avec une étiquette de VLAN sur son interface, des clés SSH seules, Fail2ban et un pare-feu local | en cours : une première VM dans le VLAN 20, les autres à faire |
+| 3. Dans pfSense : créer les VLAN 10 à 50 sur l'interface LAN, les assigner, leur donner leur passerelle | VLAN créés et assignés ; passerelles de APP (`10.10.20.1`) et SERVICES (`10.10.50.1`) **faites et testées** avec une VM |
+| 4. Écrire les règles entre VLAN, en refus par défaut, puis les tester une à une | règles de base, SSH du VPN et flux du cache **faits et testés**, flux de l'application **à faire** |
+| 5. Créer les VM, chacune avec une étiquette de VLAN sur son interface, des clés SSH seules, Fail2ban et un pare-feu local | en cours : VM 200 dans le VLAN 20 (DNS, heure et `apt update` par le cache **testés**), VM 210 `cache-apt` dans le VLAN 50 ; Fail2ban et pare-feu local des VM **à faire** |
 
 ### Étape 2 : le bridge `vmbr101` en mode VLAN
 
@@ -148,13 +151,13 @@ Je teste dans les dix minutes, avec la console du manager OVH ouverte et ma sess
 
 Dans pfSense, un VLAN est une sous-interface de la carte du LAN : `vtnet1.10` envoie et reçoit sur cette carte les trames étiquetées 10. À ce stade, c'est une simple déclaration, sans adresse ni règle : elle ne change rien au réseau actuel. J'ai pris un instantané de la VM avant de commencer (`qm snapshot 100 avant-vlan-pfsense`).
 
-*Interfaces → Assignments → VLANs → Add*, avec `vtnet1` (celui du LAN, jamais celui du WAN) comme interface parente, le **type d'étiquette C-Tag (0x8100)**, l'étiquette (10, 20, 30, puis 40) et une description. La priorité reste vide.
+*Interfaces → Assignments → VLANs → Add*, avec `vtnet1` (celui du LAN, jamais celui du WAN) comme interface parente, le **type d'étiquette C-Tag (0x8100)**, l'étiquette (10, 20, 30, 40, puis 50) et une description. La priorité reste vide.
 
-![Les quatre VLAN créés sur l'interface LAN de pfSense : DMZ, APP, DATA et MGMT](img/07-pfsense-vlans.png)
+![Les quatre premiers VLAN créés sur l'interface LAN de pfSense : DMZ, APP, DATA et MGMT (capture prise avant l'ajout du VLAN 50)](img/07-pfsense-vlans.png)
 
-Chaque VLAN est ensuite assigné à une interface (*Interfaces → Assignments*, menu *Available network ports*) : `DMZ`, `APP`, `DATA` et `MGMT`. Une interface assignée n'est pas encore active : elle ne sert à rien tant qu'on ne l'a pas activée avec une adresse, qui sera la passerelle des machines du VLAN. Les adresses MAC du WAN et du LAN sont masquées sur la capture.
+Chaque VLAN est ensuite assigné à une interface (*Interfaces → Assignments*, menu *Available network ports*) : `DMZ`, `APP`, `DATA`, `MGMT` et, plus tard, `SERVICES`. Une interface assignée n'est pas encore active : elle ne sert à rien tant qu'on ne l'a pas activée avec une adresse, qui sera la passerelle des machines du VLAN. Les adresses MAC du WAN et du LAN sont masquées sur la capture.
 
-![Les quatre VLAN assignés à des interfaces de pfSense, à côté du WAN et du LAN](img/08-pfsense-interfaces.png)
+![Les quatre premiers VLAN assignés à des interfaces de pfSense, à côté du WAN et du LAN (capture prise avant l'ajout du VLAN 50)](img/08-pfsense-interfaces.png)
 
 La liste des ports disponibles ne propose plus que `tun_wg0`, le tunnel WireGuard : il n'est pas assigné comme interface, ses règles se trouvent dans l'onglet *WireGuard*, qui regroupe les interfaces du paquet.
 
@@ -169,33 +172,45 @@ Une interface sans aucune règle refuse tout : les quatre VLAN sont fermés d'em
 | Alias | Contenu |
 |---|---|
 | `RESEAUX_PRIVES` | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` : tout ce qui est privé |
-| `RESEAUX_LAB` | les quatre VLAN, `10.10.10.0/24` à `10.10.40.0/24` |
+| `RESEAUX_LAB` | les cinq VLAN, `10.10.10.0/24` à `10.10.50.0/24`, chacun avec son masque `/24` |
 | `PORTS_WEB` | les ports 80 et 443 |
-| `MIROIRS_DEBIAN` | `deb.debian.org` et `security.debian.org` |
+| `CACHE_APT` | `10.10.50.10`, la VM du cache de paquets |
+| `MIROIRS_DEBIAN` | `deb.debian.org` et `security.debian.org` : alias de la première règle de mises à jour, remplacée par le cache |
 
 `RESEAUX_PRIVES` sert à dire « Internet » par exclusion. Il garde les trois blocs, même si le lab n'utilise pas `172.16.0.0/12` : une règle de sortie ne doit autoriser que l'Internet public, et la liste des réseaux privés doit rester complète quand le lab évolue. Sans le bloc `192.168.0.0/16`, une VM pourrait joindre l'hôte (`192.168.100.2`) et pfSense, ce que toute la conception cherche à empêcher.
 
-**Le VPN vers les VM.** Sur l'onglet *WireGuard*, une règle autorise mon PC (`10.6.0.2`) à joindre `RESEAUX_LAB` sur le port 22 : l'administration par SSH, et rien d'autre.
+**Le VPN vers les VM.** Sur l'onglet *WireGuard*, une règle autorise mon PC (`10.6.0.2`) à joindre `RESEAUX_LAB` sur le port 22 : l'administration par SSH, et rien d'autre. Testé : SSH vers la VM 210 du VLAN SERVICES, une fois `10.10.50.0/24` ajouté à l'alias.
 
-**Un groupe d'interfaces pour les règles communes.** Les quatre VLAN ont besoin des mêmes règles de base. Plutôt que de les écrire quatre fois, je crée le groupe `LAB` (*Interfaces → Interface Groups*), qui contient `DMZ`, `APP`, `DATA` et `MGMT` : une règle écrite sur son onglet s'applique au trafic qui entre par chacune des quatre interfaces. Les règles propres à un VLAN iront sur son onglet.
+**Un groupe d'interfaces pour les règles communes.** Les VLAN ont besoin des mêmes règles de base. Plutôt que de les écrire pour chacun, je crée le groupe `LAB` (*Interfaces → Interface Groups*), qui contient `DMZ`, `APP`, `DATA`, `MGMT` et `SERVICES` : une règle écrite sur son onglet s'applique au trafic qui entre par chacune de ces interfaces. Une interface oubliée dans le groupe n'hérite d'aucune de ces règles : c'est arrivé avec `SERVICES` (voir « Ce qui s'est passé »). Les règles propres à un VLAN iront sur son onglet.
 
 | Règle de l'onglet `LAB` | Source | Destination | Port |
 |---|---|---|---|
 | DNS vers pfSense | `RESEAUX_LAB` | pfSense lui-même | TCP et UDP 53 |
 | NTP vers pfSense | `RESEAUX_LAB` | pfSense lui-même | UDP 123 |
-| Mises à jour Debian | `RESEAUX_LAB` | `MIROIRS_DEBIAN` | `PORTS_WEB` |
+| Paquets par le cache | `RESEAUX_LAB` | `CACHE_APT` | TCP 3142 |
+| ~~Mises à jour Debian~~ (désactivée, remplacée par le cache) | `RESEAUX_LAB` | `MIROIRS_DEBIAN` | `PORTS_WEB` |
 
-![Les trois règles de base de l'onglet LAB : DNS, NTP et mises à jour](img/09-pfsense-regles-lab.png)
+Sur l'onglet `SERVICES`, une seule règle propre à ce VLAN : `CACHE_APT` vers tout sauf `RESEAUX_PRIVES`, ports `PORTS_WEB`. C'est la seule machine du lab qui sort vers Internet. Les deux règles du cache sont journalisées. Le détail est dans [05-cache-apt.md](05-cache-apt.md).
 
-**Des serveurs de mises à jour plutôt que tout Internet.** Une VM compromise qui peut ouvrir n'importe quelle connexion HTTPS vers Internet peut aussi sortir des données ou recevoir des ordres. Si ses seules sorties sont les serveurs de mises à jour de Debian, elle ne peut presque rien faire de plus : c'est le moindre privilège appliqué à la sortie. Une limite : `deb.debian.org` est servi par un réseau de diffusion de contenu, et son adresse change. pfSense rafraîchit sa copie régulièrement, mais une mise à jour pourrait échouer de façon intermittente si une VM reçoit une adresse que l'alias ne contient pas encore. Si le symptôme apparaît, le remède est d'autoriser temporairement les ports 80 et 443 vers tout sauf `RESEAUX_PRIVES` ; je commence par la règle la plus stricte.
+![Les trois règles de base de l'onglet LAB : DNS, NTP et mises à jour (capture prise avant le passage au cache)](img/09-pfsense-regles-lab.png)
 
-**Ce qui n'est pas ouvert.** Les VM ne peuvent ni joindre l'hôte, ni la GUI de pfSense, ni les autres VLAN : tout cela n'a aucune règle, donc reste refusé.
+**Un cache de paquets plutôt que tout Internet.** Une VM compromise qui peut ouvrir n'importe quelle connexion HTTPS vers Internet peut aussi sortir des données ou recevoir des ordres. C'est le moindre privilège appliqué à la sortie : les VM ne sortent pas du tout. Elles demandent leurs paquets à une VM de cache (apt-cacher-ng, VLAN SERVICES), seule machine autorisée à joindre Internet, sur les ports 80 et 443.
+
+Ma première règle autorisait les VM à joindre directement les miroirs de Debian, par un alias de noms (`MIROIRS_DEBIAN`). Elle a échoué en pratique : `deb.debian.org` est servi par un réseau de diffusion de contenu dont les adresses changent, pfSense et la VM résolvaient le nom chacun de leur côté, et `apt update` sur la VM 200 restait bloqué vers une adresse absente de l'alias. Le raisonnement, les options écartées et les tests sont dans [05-cache-apt.md](05-cache-apt.md).
+
+**Ce qui n'est pas ouvert.** Les VM ne peuvent ni joindre l'hôte, ni la GUI de pfSense, ni les autres VLAN (à part le port 3142 du cache) : tout cela n'a aucune règle, donc reste refusé.
+
+**Testé depuis la VM 200 (VLAN APP).** Résolution DNS par pfSense (`getent hosts deb.debian.org`), synchronisation de l'heure (`timedatectl`) et `apt update` à travers le cache, avec la règle `MIROIRS_DEBIAN` désactivée : tout réussit.
 
 ### Ce qui s'est passé
 
 **Un chemin faux dans le premier script.** J'avais écrit `/usr/sbin/ip`, alors que `ip` est dans `/usr/bin/ip`. La ligne aurait échoué sans bruit, et l'extinction du filtrage n'aurait jamais eu lieu. J'ai corrigé en fixant le `PATH` au début du script : il ne dépend plus d'un chemin deviné, ni de l'environnement dans lequel la minuterie le lance. C'est aussi une précaution de sécurité pour un script lancé en root : seuls des dossiers appartenant à root figurent dans la liste.
 
 **`ifreload` introuvable pour un utilisateur ordinaire.** `command -v ifreload` ne répondait rien : sur Debian, `/usr/sbin` n'est pas dans le `PATH` d'un utilisateur ordinaire. L'outil est bien installé, et `sudo` le trouve.
+
+**SSH refusé vers la VM du cache.** Le journal de pfSense montrait un refus par défaut de `10.6.0.2` vers `10.10.50.10:22`. La règle SSH du VPN vise `RESEAUX_LAB`, qui ne contenait pas encore `10.10.50.0/24`. Corrigé en l'ajoutant à l'alias, avec son masque `/24` : sans masque, pfSense ne retient qu'une adresse seule.
+
+**DNS muet sur la VM du cache.** Le journal montrait un refus vers `10.10.50.1` sur le port 53. L'interface `SERVICES` n'était pas membre du groupe `LAB` : elle n'héritait d'aucune règle de base. Corrigé en l'ajoutant au groupe. **Leçon** : une règle posée sur l'onglet d'un groupe ne s'applique qu'à ses membres ; vérifier l'appartenance avant de chercher ailleurs.
 
 ## Points ouverts
 

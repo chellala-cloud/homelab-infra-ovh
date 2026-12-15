@@ -27,11 +27,13 @@ graph TD
             VMBR101 --> VLAN20[VLAN 20 - APP]
             VMBR101 --> VLAN30[VLAN 30 - DATA]
             VMBR101 --> VLAN40[VLAN 40 - MGMT]
+            VMBR101 --> VLAN50[VLAN 50 - SERVICES]
 
             VLAN10 --> DMZ_Stack[Traefik / CrowdSec / WAF]
             VLAN20 --> APP_Stack[Serveur web / Apache / PHP]
             VLAN30 --> DATA_Stack[Base de données]
             VLAN40 --> MGMT_Stack[Monitoring / Backup / PBS]
+            VLAN50 --> SERVICES_Stack[Cache de paquets apt-cacher-ng]
         end
     end
 
@@ -54,8 +56,10 @@ graph TD
 | Pare-feu de l'hôte (nftables), SSH durci, Fail2ban, test de redémarrage | Fait |
 | Pont VLAN-aware, quatre VLAN créés et assignés dans pfSense, règles de base (DNS, heure, mises à jour) | Fait |
 | DNS de pfSense (transmission, DNSSEC) et heure vérifiés | Fait |
-| Première VM dans le VLAN APP (20) | En cours : tests de DNS, d'heure et de mises à jour à terminer |
-| Pare-feu OVH de l'IP additionnelle : règles DNS et NTP restreintes | En cours |
+| Première VM dans le VLAN APP (20) : DNS, heure et mises à jour testés | Fait |
+| VLAN 50 SERVICES et cache de paquets (apt-cacher-ng) : les VM se mettent à jour sans sortie vers Internet | Fait |
+| Pare-feu OVH de l'IP additionnelle : règles DNS et NTP restreintes à des serveurs précis | Fait |
+| SSH de pfSense vérifié désactivé | Fait |
 | Reverse proxy, WAF, CrowdSec | À faire |
 | Application hébergée | À choisir |
 | Sauvegarde et supervision | À faire |
@@ -80,7 +84,7 @@ pfSense a besoin d'Internet pour s'installer, alors que l'IP additionnelle d'OVH
 
 Deux adresses publiques mènent au serveur, par deux portes distinctes : l'IP principale mène à l'hôte Proxmox (filtrée par le pare-feu OVH et par nftables), l'IP additionnelle mène à pfSense, qui porte le VPN et protège les machines virtuelles. pfSense n'est donc pas devant l'hôte : c'est la porte des VM. Son WAN est branché sur le pont `vmbr0`, avec la MAC virtuelle (vMAC) qu'OVH associe à l'IP additionnelle ; pfSense assure ensuite le routage et le filtrage vers chaque VM.
 
-Quatre VLANs séparent les rôles par fonction, et l'hôte Proxmox reste dans son propre réseau (`192.168.100.0/24`), sans adresse dans les VLAN :
+Cinq VLAN séparent les rôles par fonction, et l'hôte Proxmox reste dans son propre réseau (`192.168.100.0/24`), sans adresse dans les VLAN :
 
 | VLAN | Rôle | Accès entrant autorisé |
 | :--- | :--- | :--- |
@@ -88,6 +92,9 @@ Quatre VLANs séparent les rôles par fonction, et l'hôte Proxmox reste dans so
 | **APP (20)** | Serveur web (Apache, PHP) | VLAN DMZ uniquement |
 | **DATA (30)** | Base de données | VLAN APP uniquement (port de la base, 3306 pour MariaDB) |
 | **MGMT (40)** | Sauvegarde, supervision, poste d'administration | Accès distant via **VPN WireGuard (pfSense)** ou tunnel SSH |
+| **SERVICES (50)** | Cache de paquets apt-cacher-ng, seule machine qui sort vers Internet | Les VLAN du lab, sur le port du cache (3142) uniquement |
+
+Les VM n'ont pas d'accès direct à Internet : elles prennent leurs mises à jour auprès du cache du VLAN SERVICES, seul autorisé à sortir, et uniquement vers l'Internet public (ports 80 et 443). Le choix et les tests sont dans [docs/05-cache-apt.md](docs/05-cache-apt.md).
 
 Le plan d'adressage, la place de l'hôte et les règles de filtrage inter-VLAN sont documentés dans [docs/02-reseau-vlan.md](docs/02-reseau-vlan.md).
 
@@ -153,9 +160,10 @@ Ces écarts avec une architecture pleinement HA sont volontairement documentés 
 ## Documentation complète
 
 * [docs/00-installation-proxmox.md](docs/00-installation-proxmox.md) — installation de Proxmox sur le serveur dédié OVHcloud et accès initial par tunnel SSH.
-* [docs/02-reseau-vlan.md](docs/02-reseau-vlan.md)
+* [docs/02-reseau-vlan.md](docs/02-reseau-vlan.md) — plan d'adressage des VLAN, place de l'hôte, flux autorisés entre VLAN et mise en œuvre.
 * [docs/03-pfsense.md](docs/03-pfsense.md) — installation de pfSense, sas NAT temporaire, accès à la GUI, bascule sur l'IP additionnelle. Le pas-à-pas complet est dans [docs/03-pfsense-pas-a-pas.md](docs/03-pfsense-pas-a-pas.md).
 * [docs/04-hardening.md](docs/04-hardening.md) — sécurité : pare-feu OVH, SSH, tunnel, double authentification, secours.
+* [docs/05-cache-apt.md](docs/05-cache-apt.md) — mises à jour des VM sans sortie vers Internet : VLAN SERVICES et cache apt-cacher-ng.
 * [docs/06-adr-migration-ovh.md](docs/06-adr-migration-ovh.md) — pourquoi ce projet succède à la version lab (8 Go RAM) et ce qui a changé.
 
 ---
@@ -166,7 +174,7 @@ Ces écarts avec une architecture pleinement HA sont volontairement documentés 
 * **Réseau & Sécurité :** pfSense (Unbound DNS, WireGuard)
 * **Reverse Proxy & WAF :** Traefik, Coraza WAF, CrowdSec
 * **Web & Data :** application à choisir : la pile (serveur web, PHP, moteur de base de données) en découle
-* **Système :** Debian, nftables, OpenSSH durci, Fail2ban
+* **Système :** Debian, nftables, OpenSSH durci, Fail2ban, apt-cacher-ng
 * **Supervision & Sauvegarde :** Prometheus, Grafana, Proxmox Backup Server / Borgbackup
 
 ---
@@ -175,6 +183,7 @@ Ces écarts avec une architecture pleinement HA sont volontairement documentés 
 
 * [x] Retrait du sas NAT temporaire
 * [x] Pont VLAN-aware, quatre VLAN et règles de base dans pfSense
+* [x] VLAN SERVICES et cache de paquets pour les mises à jour des VM
 * [ ] Choix et déploiement de l'application hébergée (VLAN APP et DATA)
 * [ ] VPN site-à-site vers une seconde machine (Windows Server / Active Directory)
 * [ ] Automatisation de la configuration (Ansible)
